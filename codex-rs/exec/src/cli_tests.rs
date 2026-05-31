@@ -83,3 +83,34 @@ fn removed_full_auto_flag_reports_migration_path() {
         Some("warning: `--full-auto` is deprecated; use `--sandbox workspace-write` instead.")
     );
 }
+
+#[test]
+fn private_drop_desktop_worker_parses_flags() {
+    let cli = Cli::parse_from([
+        "codex-exec",
+        "private-drop-desktop-worker",
+        "--base-url",
+        "http://127.0.0.1:8080/api",
+        "--token",
+        "secret",
+        "--worker",
+        "desktop-1",
+        "--once",
+        "--poll-interval-ms",
+        "25",
+    ]);
+
+    let Some(Command::PrivateDropDesktopWorker(args)) = cli.command else {
+        panic!("expected private-drop desktop worker command");
+    };
+    assert_eq!(
+        args,
+        PrivateDropDesktopWorkerArgs {
+            base_url: Some("http://127.0.0.1:8080/api".to_string()),
+            token: Some("secret".to_string()),
+            worker: "desktop-1".to_string(),
+            once: true,
+            poll_interval_ms: 25,
+        }
+    );
+}

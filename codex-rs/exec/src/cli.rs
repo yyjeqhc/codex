@@ -169,6 +169,10 @@ pub enum Command {
 
     /// Run a code review against the current repository.
     Review(ReviewArgs),
+
+    /// Experimental private-drop desktop task worker.
+    #[command(name = "private-drop-desktop-worker")]
+    PrivateDropDesktopWorker(PrivateDropDesktopWorkerArgs),
 }
 
 #[derive(Args, Debug)]
@@ -309,3 +313,26 @@ pub enum Color {
 #[cfg(test)]
 #[path = "cli_tests.rs"]
 mod tests;
+
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct PrivateDropDesktopWorkerArgs {
+    /// private-drop API base URL, for example http://127.0.0.1:8080/api.
+    #[arg(long = "base-url", value_name = "URL")]
+    pub base_url: Option<String>,
+
+    /// Bearer token for private-drop. Defaults to PRIVATE_DROP_TOKEN or DROP_TOKEN.
+    #[arg(long = "token", value_name = "TOKEN")]
+    pub token: Option<String>,
+
+    /// Worker id recorded in private-drop task events.
+    #[arg(long = "worker", default_value = "codex-desktop-worker")]
+    pub worker: String,
+
+    /// Poll once and exit when no task is available.
+    #[arg(long = "once", default_value_t = false)]
+    pub once: bool,
+
+    /// Poll interval in milliseconds when --once is not set.
+    #[arg(long = "poll-interval-ms", default_value_t = 2000)]
+    pub poll_interval_ms: u64,
+}

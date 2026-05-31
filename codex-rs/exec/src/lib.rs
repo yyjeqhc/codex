@@ -9,6 +9,7 @@ mod event_processor;
 mod event_processor_with_human_output;
 pub(crate) mod event_processor_with_jsonl_output;
 pub(crate) mod exec_events;
+mod private_drop_desktop_worker;
 
 pub use cli::Cli;
 pub use cli::Command;
@@ -152,6 +153,7 @@ use uuid::Uuid;
 
 use crate::cli::Command as ExecCommand;
 use crate::event_processor::EventProcessor;
+use crate::private_drop_desktop_worker::run_private_drop_desktop_worker;
 
 const DEFAULT_ANALYTICS_ENABLED: bool = true;
 const EXEC_DEFAULT_LOG_FILTER: &str = "error,opentelemetry_sdk=off,opentelemetry_otlp=off";
@@ -255,6 +257,10 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         output_schema: output_schema_path,
         config_overrides,
     } = cli;
+    if let Some(ExecCommand::PrivateDropDesktopWorker(args)) = command.as_ref() {
+        return run_private_drop_desktop_worker(args.clone());
+    }
+
     let shared = shared.into_inner();
     let SharedCliOptions {
         images,
@@ -614,6 +620,11 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
             let review_request = build_review_request(review_cli)?;
             let summary = codex_core::review_prompts::user_facing_hint(&review_request.target);
             (InitialOperation::Review { review_request }, summary)
+        }
+        (Some(ExecCommand::PrivateDropDesktopWorker(_)), _, _) => {
+            return Err(anyhow::anyhow!(
+                "private-drop desktop worker should be dispatched before starting a Codex session"
+            ));
         }
         (Some(ExecCommand::Resume(args)), root_prompt, imgs) => {
             let prompt_arg = args
