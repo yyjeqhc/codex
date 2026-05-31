@@ -335,4 +335,16 @@ pub struct PrivateDropDesktopWorkerArgs {
     /// Poll interval in milliseconds when --once is not set.
     #[arg(long = "poll-interval-ms", default_value_t = 2000)]
     pub poll_interval_ms: u64,
+
+    /// Optional external handler command. The worker sends task JSON on stdin and reads event JSONL from stdout.
+    #[arg(long = "handler", value_name = "COMMAND")]
+    pub handler: Option<String>,
+
+    /// Handler timeout in seconds.
+    #[arg(long = "handler-timeout-secs", default_value_t = 300)]
+    pub handler_timeout_secs: u64,
+
+    /// Allow handler to mark tasks completed. By default completed is coerced to needs_input.
+    #[arg(long = "allow-handler-completed", default_value_t = false)]
+    pub allow_handler_completed: bool,
 }

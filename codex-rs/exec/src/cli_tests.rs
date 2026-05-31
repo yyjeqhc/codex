@@ -98,6 +98,10 @@ fn private_drop_desktop_worker_parses_flags() {
         "--once",
         "--poll-interval-ms",
         "25",
+        "--handler",
+        "python worker.py",
+        "--handler-timeout-secs",
+        "30",
     ]);
 
     let Some(Command::PrivateDropDesktopWorker(args)) = cli.command else {
@@ -111,6 +115,9 @@ fn private_drop_desktop_worker_parses_flags() {
             worker: "desktop-1".to_string(),
             once: true,
             poll_interval_ms: 25,
+            handler: Some("python worker.py".to_string()),
+            handler_timeout_secs: 30,
+            allow_handler_completed: false,
         }
     );
 }
