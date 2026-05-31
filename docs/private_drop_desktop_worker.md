@@ -38,10 +38,12 @@ Options:
 - `--handler`: external command that handles the claimed task.
 - `--handler-timeout-secs`: timeout for each handler invocation.
 - `--allow-handler-completed`: allow handler output to mark the task as `completed`. Without this flag, handler `completed` events are converted to `needs_input`.
+- `--interactive`: after the first handler pass, keep polling task events for `desktop_command:` JSON and pass matching commands back to the handler.
+- `--command-poll-interval-ms`: polling interval for interactive commands.
 
 ## Handler protocol
 
-The handler receives one JSON object on stdin:
+The handler receives one JSON object on stdin. For the first pass, `command` is `null`:
 
 ```json
 {
@@ -51,8 +53,10 @@ The handler receives one JSON object on stdin:
     "instructions": "..."
   },
   "worker": "win-wechat-1",
+  "command": null,
   "protocol": {
     "event_format": "jsonl",
+    "command_event_prefix": "desktop_command:",
     "statuses": ["pending", "running", "completed", "failed", "needs_input", "cancelled"],
     "default_confirmation_required": true
   }
@@ -85,6 +89,43 @@ Codex converts it to:
 ```
 
 Use `--allow-handler-completed` only for low-risk flows where no human confirmation is required.
+
+## Interactive screenshot/command loop
+
+When started with `--interactive`, the worker continues polling the task detail endpoint after the first handler pass. It looks for task event messages that start with `desktop_command:` and contain JSON.
+
+Example operator event message:
+
+```text
+desktop_command: {"op":"press","key":"esc"}
+```
+
+The next handler invocation receives:
+
+```json
+{
+  "task": {"id":"...","title":"...","instructions":"..."},
+  "worker": "win-wechat-1",
+  "command": {"op":"press","key":"esc"},
+  "protocol": {"event_format":"jsonl","command_event_prefix":"desktop_command:"}
+}
+```
+
+Suggested command set for a Windows GUI handler:
+
+```jsonl
+{"op":"click","x":143,"y":350}
+{"op":"double_click","x":143,"y":350}
+{"op":"type","text":"文件传输助手"}
+{"op":"paste","text":"这是一条草稿"}
+{"op":"hotkey","keys":["ctrl","a"]}
+{"op":"press","key":"esc"}
+{"op":"wait","ms":500}
+{"op":"screenshot"}
+{"op":"stop"}
+```
+
+The handler should execute one command, capture a fresh screenshot, and emit a new `needs_input` event with `screenshot_url`. This creates a remote computer-use loop: screenshot → operator command → local execution → screenshot.
 
 ## Windows WeChat MVP shape
 

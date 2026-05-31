@@ -3,11 +3,14 @@ use anyhow::Context;
 use anyhow::Result;
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::io::Write;
 use std::process::Command;
 use std::process::Stdio;
 use std::time::Duration;
 use std::time::Instant;
+
+const DESKTOP_COMMAND_PREFIX: &str = "desktop_command:";
 
 const VALID_STATUSES: &[&str] = &[
     "pending",
@@ -26,10 +29,21 @@ struct DesktopTask {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct DesktopTaskEvent {
+    id: String,
+    status: String,
+    worker: Option<String>,
+    message: Option<String>,
+    created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct WorkerConfig {
     handler: Option<String>,
     handler_timeout_secs: u64,
     allow_handler_completed: bool,
+    interactive: bool,
+    command_poll_interval_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +58,8 @@ pub(crate) fn run_private_drop_desktop_worker(args: PrivateDropDesktopWorkerArgs
         handler: args.handler.clone(),
         handler_timeout_secs: args.handler_timeout_secs,
         allow_handler_completed: args.allow_handler_completed,
+        interactive: args.interactive,
+        command_poll_interval_ms: args.command_poll_interval_ms,
     };
     let client = PrivateDropDesktopClient::from_args(args)?;
     loop {
@@ -80,14 +96,9 @@ fn process_task(
     )?;
 
     if let Some(handler) = worker_config.handler.as_deref() {
-        let events = run_handler(handler, worker_config, client, &task)?;
-        for event in events {
-            client.append_event(
-                &task.id,
-                &event.status,
-                &event.message,
-                event.screenshot_url.as_deref(),
-            )?;
+        run_handler_and_append(client, worker_config, handler, &task, None)?;
+        if worker_config.interactive {
+            run_interactive_loop(client, worker_config, handler, &task)?;
         }
     } else {
         client.append_event(
@@ -164,6 +175,35 @@ impl PrivateDropDesktopClient {
         }))
     }
 
+    fn get_task_detail(&self, task_id: &str) -> Result<Vec<DesktopTaskEvent>> {
+        let response = self.get_json(&format!("desktop/tasks/{task_id}"))?;
+        if !response
+            .get("success")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return Err(anyhow::anyhow!(
+                "get task detail failed: {}",
+                response
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown error")
+            ));
+        }
+        let events = response
+            .get("events")
+            .and_then(Value::as_array)
+            .map(|events| {
+                events
+                    .iter()
+                    .map(parse_desktop_task_event)
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
+        Ok(events)
+    }
+
     fn append_event(
         &self,
         task_id: &str,
@@ -197,37 +237,75 @@ impl PrivateDropDesktopClient {
         ))
     }
 
+    fn get_json(&self, path: &str) -> Result<Value> {
+        let url = format!("{}/{}", self.base_url, path.trim_start_matches('/'));
+        let curl_config = curl_config_get(&self.token);
+        run_curl_json(&url, &curl_config)
+    }
+
     fn post_json(&self, path: &str, body: &Value) -> Result<Value> {
         let url = format!("{}/{}", self.base_url, path.trim_start_matches('/'));
         let curl_config = curl_config(&self.token, body);
-        let mut child = Command::new("curl")
-            .arg("-sS")
-            .arg("--config")
-            .arg("-")
-            .arg(&url)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .with_context(|| format!("failed to start curl for {url}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(curl_config.as_bytes())
-                .with_context(|| format!("failed to write curl config for {url}"))?;
+        run_curl_json(&url, &curl_config)
+    }
+}
+
+fn run_handler_and_append(
+    client: &PrivateDropDesktopClient,
+    config: &WorkerConfig,
+    handler: &str,
+    task: &DesktopTask,
+    command: Option<&Value>,
+) -> Result<()> {
+    let events = run_handler(handler, config, client, task, command)?;
+    for event in events {
+        client.append_event(
+            &task.id,
+            &event.status,
+            &event.message,
+            event.screenshot_url.as_deref(),
+        )?;
+    }
+    Ok(())
+}
+
+fn run_interactive_loop(
+    client: &PrivateDropDesktopClient,
+    config: &WorkerConfig,
+    handler: &str,
+    task: &DesktopTask,
+) -> Result<()> {
+    client.append_event(
+        &task.id,
+        "needs_input",
+        &format!(
+            "Interactive desktop worker is waiting for commands. Add an event message like: {} {{\"op\":\"press\",\"key\":\"esc\"}}",
+            DESKTOP_COMMAND_PREFIX
+        ),
+        None,
+    )?;
+    let mut seen = HashSet::new();
+    loop {
+        let events = client.get_task_detail(&task.id)?;
+        for event in events {
+            if seen.contains(&event.id) {
+                continue;
+            }
+            seen.insert(event.id.clone());
+            if event.worker.as_deref() == Some(client.worker.as_str()) {
+                continue;
+            }
+            let Some(command) = event.message.as_deref().and_then(parse_desktop_command) else {
+                continue;
+            };
+            run_handler_and_append(client, config, handler, task, Some(&command))?;
+            if command.get("op").and_then(Value::as_str) == Some("stop") {
+                return Ok(());
+            }
         }
-        let output = child
-            .wait_with_output()
-            .with_context(|| format!("failed to run curl for {url}"))?;
-        if !output.status.success() {
-            return Err(anyhow::anyhow!(
-                "curl failed for {}: exit {:?}: {}",
-                url,
-                output.status.code(),
-                String::from_utf8_lossy(&output.stderr)
-            ));
-        }
-        serde_json::from_slice(&output.stdout)
-            .with_context(|| format!("failed to parse private-drop response from {url}"))
+        std::thread::sleep(Duration::from_millis(
+            config.command_poll_interval_ms.max(100),
+        ));
     }
 }
 
@@ -236,12 +314,15 @@ fn run_handler(
     config: &WorkerConfig,
     client: &PrivateDropDesktopClient,
     task: &DesktopTask,
+    command: Option<&Value>,
 ) -> Result<Vec<HandlerEvent>> {
     let payload = serde_json::json!({
         "task": task,
         "worker": client.worker,
+        "command": command,
         "protocol": {
             "event_format": "jsonl",
+            "command_event_prefix": DESKTOP_COMMAND_PREFIX,
             "statuses": VALID_STATUSES,
             "default_confirmation_required": !config.allow_handler_completed,
         }
@@ -391,6 +472,68 @@ fn normalize_handler_event(
     })
 }
 
+fn parse_desktop_task_event(value: &Value) -> Result<DesktopTaskEvent> {
+    Ok(DesktopTaskEvent {
+        id: required_string(value, "id")?,
+        status: required_string(value, "status")?,
+        worker: value
+            .get("worker")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        message: value
+            .get("message")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        created_at: value
+            .get("created_at")
+            .and_then(Value::as_i64)
+            .unwrap_or_default(),
+    })
+}
+
+fn parse_desktop_command(message: &str) -> Option<Value> {
+    let payload = message.trim().strip_prefix(DESKTOP_COMMAND_PREFIX)?.trim();
+    serde_json::from_str(payload).ok()
+}
+
+fn run_curl_json(url: &str, curl_config: &str) -> Result<Value> {
+    let mut child = Command::new("curl")
+        .arg("-sS")
+        .arg("--config")
+        .arg("-")
+        .arg(url)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed to start curl for {url}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(curl_config.as_bytes())
+            .with_context(|| format!("failed to write curl config for {url}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .with_context(|| format!("failed to run curl for {url}"))?;
+    if !output.status.success() {
+        return Err(anyhow::anyhow!(
+            "curl failed for {}: exit {:?}: {}",
+            url,
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    serde_json::from_slice(&output.stdout)
+        .with_context(|| format!("failed to parse private-drop response from {url}"))
+}
+
+fn curl_config_get(token: &str) -> String {
+    format!(
+        "request = \"GET\"\nheader = \"{}\"\n",
+        curl_config_escape(&format!("Authorization: Bearer {token}")),
+    )
+}
+
 fn curl_config(token: &str, body: &Value) -> String {
     format!(
         "request = \"POST\"\nheader = \"{}\"\nheader = \"Content-Type: application/json\"\ndata = \"{}\"\n",
@@ -425,6 +568,8 @@ mod tests {
     use super::WorkerConfig;
     use super::curl_config;
     use super::normalize_handler_event;
+    use super::parse_desktop_command;
+    use super::parse_desktop_task_event;
     use super::parse_handler_events;
     use super::required_string;
     use pretty_assertions::assert_eq;
@@ -435,6 +580,8 @@ mod tests {
             handler: Some("handler".to_string()),
             handler_timeout_secs: 1,
             allow_handler_completed: false,
+            interactive: false,
+            command_poll_interval_ms: 1000,
         }
     }
 
@@ -486,5 +633,30 @@ mod tests {
     fn completed_can_be_allowed_explicitly() {
         let event = normalize_handler_event("completed", "done", None, true).unwrap();
         assert_eq!(event.status, "completed");
+    }
+
+    #[test]
+    fn desktop_command_parses_prefixed_json() {
+        let command =
+            parse_desktop_command("desktop_command: {\"op\":\"press\",\"key\":\"esc\"}").unwrap();
+        assert_eq!(command.get("op").and_then(|v| v.as_str()), Some("press"));
+        assert_eq!(command.get("key").and_then(|v| v.as_str()), Some("esc"));
+        assert!(parse_desktop_command("not a command").is_none());
+    }
+
+    #[test]
+    fn desktop_task_event_parses_optional_fields() {
+        let event = parse_desktop_task_event(&json!({
+            "id": "evt-1",
+            "status": "running",
+            "worker": "operator",
+            "message": "desktop_command: {\"op\":\"wait\"}",
+            "created_at": 42,
+        }))
+        .unwrap();
+        assert_eq!(event.id, "evt-1");
+        assert_eq!(event.status, "running");
+        assert_eq!(event.worker.as_deref(), Some("operator"));
+        assert_eq!(event.created_at, 42);
     }
 }

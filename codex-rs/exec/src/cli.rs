@@ -347,4 +347,12 @@ pub struct PrivateDropDesktopWorkerArgs {
     /// Allow handler to mark tasks completed. By default completed is coerced to needs_input.
     #[arg(long = "allow-handler-completed", default_value_t = false)]
     pub allow_handler_completed: bool,
+
+    /// Keep polling task events for desktop_command JSON after the initial handler pass.
+    #[arg(long = "interactive", default_value_t = false)]
+    pub interactive: bool,
+
+    /// Poll interval in milliseconds while waiting for desktop_command events.
+    #[arg(long = "command-poll-interval-ms", default_value_t = 1000)]
+    pub command_poll_interval_ms: u64,
 }
